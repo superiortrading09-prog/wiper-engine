@@ -1,0 +1,89 @@
+﻿use sha2::{Sha256, Digest};
+use std::process::Command;
+use std::fs::{OpenOptions, read_to_string};
+use std::io::Write;
+use std::time::SystemTime;
+
+fn hash(prev: &str, cur: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(prev.as_bytes());
+    h.update(cur.as_bytes());
+    format!("{:x}", h.finalize())
+}
+
+fn write_log(event: &str, prev: &str) -> String {
+    let timestamp = format!("{:?}", SystemTime::now());
+    let record = format!("{}|{}", timestamp, event);
+    let new_hash = hash(prev, &record);
+
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open("audit.log")
+        .expect("log open failed");
+
+    writeln!(file, "{}|{}", record, new_hash).unwrap();
+    new_hash
+}
+
+/// Verify the integrity of the audit log chain. Returns Ok(true) when valid.
+fn verify_audit_log() -> Result<bool, String> {
+    let data = read_to_string("audit.log").map_err(|e| format!("read error: {}", e))?;
+    let mut prev = String::from("GENESIS");
+
+    for (idx, line) in data.lines().enumerate() {
+        // expected format: "<timestamp>|<event>|<hash>"
+        let parts: Vec<&str> = line.rsplitn(2, '|').collect(); // [hash, "<timestamp>|<event>"]
+        if parts.len() != 2 {
+            return Err(format!("malformed line {}: {}", idx + 1, line));
+        }
+        let rec_hash = parts[0];
+        let record = parts[1];
+        let computed = hash(&prev, record);
+        if computed != rec_hash {
+            return Ok(false);
+        }
+        prev = rec_hash.to_string();
+    }
+
+    Ok(true)
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let mut chain = String::from("GENESIS");
+
+    if args.iter().any(|a| a == "--detect-nvme") {
+        match Command::new("wmic").args(&["diskdrive", "get", "Model,InterfaceType"]).output() {
+            Ok(out) => {
+                println!("{}", String::from_utf8_lossy(&out.stdout));
+                chain = write_log("NVME_DETECTED", &chain);
+            }
+            Err(e) => eprintln!("wmic failed: {}", e),
+        }
+    }
+
+    if args.iter().any(|a| a == "--clear-tpm") {
+        match Command::new("powershell").args(&["-Command", "Clear-Tpm"]).spawn() {
+            Ok(_) => chain = write_log("TPM_CLEAR_SCHEDULED", &chain),
+            Err(e) => eprintln!("TPM clear failed: {}", e),
+        }
+    }
+
+    if args.iter().any(|a| a == "--wipe-hdd") {
+        match Command::new("cipher").args(&["/w:C:"]).spawn() {
+            Ok(_) => chain = write_log("HDD_OVERWRITE_STARTED", &chain),
+            Err(e) => eprintln!("cipher failed: {}", e),
+        }
+    }
+
+    if args.iter().any(|a| a == "--verify-log") {
+        match verify_audit_log() {
+            Ok(true) => println!("audit log valid"),
+            Ok(false) => println!("audit log tampered"),
+            Err(e) => println!("verify error: {}", e),
+        }
+    }
+
+    println!("Audit chain head: {}", chain);
+}

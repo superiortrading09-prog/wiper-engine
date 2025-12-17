@@ -1,0 +1,62 @@
+﻿use sha2::{Sha256, Digest};
+use std::process::Command;
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::time::SystemTime;
+
+fn hash(prev: &str, cur: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(prev.as_bytes());
+    h.update(cur.as_bytes());
+    format!("{:x}", h.finalize())
+}
+
+fn write_log(event: &str, prev: &str) -> String {
+    let timestamp = format!("{:?}", SystemTime::now());
+    let record = format!("{}|{}", timestamp, event);
+    let new_hash = hash(prev, &record);
+
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open("audit.log")
+        .expect("log open failed");
+
+    writeln!(file, "{}|{}", record, new_hash).unwrap();
+    new_hash
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let mut chain = String::from("GENESIS");
+
+    if args.contains(&"--detect-nvme".into()) {
+        let out = Command::new("wmic")
+            .args(&["diskdrive", "get", "Model,InterfaceType"])
+            .output()
+            .expect("wmic failed");
+
+        println!("{}", String::from_utf8_lossy(&out.stdout));
+        chain = write_log("NVME_DETECTED", &chain);
+    }
+
+    if args.contains(&"--clear-tpm".into()) {
+        Command::new("powershell")
+            .args(&["-Command", "Clear-Tpm"])
+            .spawn()
+            .expect("TPM clear failed");
+
+        chain = write_log("TPM_CLEAR_SCHEDULED", &chain);
+    }
+
+    if args.contains(&"--wipe-hdd".into()) {
+        Command::new("cipher")
+            .args(&["/w:C:"])
+            .spawn()
+            .expect("cipher failed");
+
+        chain = write_log("HDD_OVERWRITE_STARTED", &chain);
+    }
+
+    println!("Audit chain head: {}", chain);
+}

@@ -1,0 +1,213 @@
+﻿use sha2::{Sha256, Digest};
+use std::process::Command;
+use std::fs::{OpenOptions, read_to_string};
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::thread;
+use std::time::SystemTime;
+use log::{info, warn, error, debug};
+use serde_json::Value;
+
+fn hash(prev: &str, cur: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(prev.as_bytes());
+    h.update(cur.as_bytes());
+    format!("{:x}", h.finalize())
+}
+
+/// Check if BitLocker is active for C:. Returns true if encrypted / protected.
+fn bitlocker_protected() -> bool {
+    // Use manage-bde for wide compatibility
+    if let Ok(out) = Command::new("manage-bde").args(&["-status", "C:"]).output() {
+        let txt = String::from_utf8_lossy(&out.stdout).to_lowercase();
+        if txt.contains("percentage encrypted") || txt.contains("protection status: on") {
+            return true;
+        }
+    }
+    // fallback: try PowerShell Get-BitLockerVolume
+    if let Ok(out) = Command::new("powershell").args(&["-Command", "Get-BitLockerVolume -MountPoint C: | Select-Object -ExpandProperty ProtectionStatus"]).output() {
+        let txt = String::from_utf8_lossy(&out.stdout).to_lowercase();
+        if txt.contains('1') || txt.contains("on") || txt.contains("true") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Check if Secure Boot is enabled (UEFI). Returns true when enabled.
+fn secure_boot_enabled() -> bool {
+    if let Ok(out) = Command::new("powershell").args(&["-Command", "Confirm-SecureBootUEFI"]).output() {
+        let txt = String::from_utf8_lossy(&out.stdout).to_lowercase();
+        return txt.contains("true");
+    }
+    false
+}
+
+fn write_log(event: &str, prev: &str) -> String {
+    let timestamp = format!("{:?}", SystemTime::now());
+    let record = format!("{}|{}", timestamp, event);
+    let new_hash = hash(prev, &record);
+
+    let mut file = match OpenOptions::new().create(true).append(true).open("audit.log") {
+        Ok(f) => f,
+        Err(e) => {
+            error!("log open failed: {}", e);
+            return String::new();
+        }
+    };
+
+    if let Err(e) = writeln!(file, "{}|{}", record, new_hash) {
+        error!("failed to write audit log: {}", e);
+        return String::new();
+    }
+    new_hash
+}
+
+/// Verify the integrity of the audit log chain. Returns Ok(true) when valid.
+fn verify_audit_log() -> Result<bool, String> {
+    let data = read_to_string("audit.log").map_err(|e| format!("read error: {}", e))?;
+    let mut prev = String::from("GENESIS");
+
+    for (idx, line) in data.lines().enumerate() {
+        // expected format: "<timestamp>|<event>|<hash>"
+        let parts: Vec<&str> = line.rsplitn(2, '|').collect(); // [hash, "<timestamp>|<event>"]
+        if parts.len() != 2 {
+            return Err(format!("malformed line {}: {}", idx + 1, line));
+        }
+        let rec_hash = parts[0];
+        let record = parts[1];
+        let computed = hash(&prev, record);
+        if computed != rec_hash {
+            return Ok(false);
+        }
+        prev = rec_hash.to_string();
+    }
+
+    Ok(true)
+}
+
+fn start_ipc_server() {
+    thread::spawn(|| {
+        let listener = TcpListener::bind("127.0.0.1:8765").expect("ipc bind failed");
+        info!("IPC server listening on 127.0.0.1:8765");
+        for stream in listener.incoming() {
+            match stream {
+                Ok(mut s) => {
+                    thread::spawn(move || handle_client(&mut s));
+                }
+                Err(e) => {
+                    warn!("IPC accept error: {}", e);
+                }
+            }
+        }
+    });
+}
+
+fn handle_client(stream: &mut TcpStream) {
+    let mut buf = String::new();
+    if let Err(e) = stream.read_to_string(&mut buf) {
+        warn!("read err: {}", e);
+        return;
+    }
+
+    let mut chain = String::from("GENESIS");
+    let mut response = Value::Null;
+
+    let parsed = serde_json::from_str::<Value>(&buf);
+    if parsed.is_err() {
+        response = Value::String("invalid json".into());
+    } else if let Ok(v) = parsed {
+        if let Some(action) = v.get("action").and_then(|a| a.as_str()) {
+            match action {
+                "detect_nvme" => {
+                    match Command::new("powershell").args(&["-Command", "Get-Disk | Select Model,BusType | ConvertTo-Json"]).output() {
+                        Ok(out) => {
+                            let txt = String::from_utf8_lossy(&out.stdout).to_string();
+                            chain = write_log("NVME_DETECTED", &chain);
+                            response = Value::String(txt);
+                        }
+                        Err(e) => response = Value::String(format!("ps failed: {}", e)),
+                    }
+                }
+
+                "verify_log" => match verify_audit_log() {
+                    Ok(true) => response = Value::String("audit log valid".into()),
+                    Ok(false) => response = Value::String("audit log tampered".into()),
+                    Err(e) => response = Value::String(format!("verify error: {}", e)),
+                },
+
+                _ => response = Value::String("unknown action".into()),
+            }
+        } else {
+            response = Value::String("missing action".into());
+        }
+    }
+
+    let resp_txt = serde_json::to_string(&response).unwrap_or_else(|_| "\"serialize error\"".into());
+    let _ = stream.write_all(resp_txt.as_bytes());
+}
+
+fn main() {
+    env_logger::init();
+
+    let args: Vec<String> = std::env::args().collect();
+    let mut chain = String::from("GENESIS");
+
+    // verify audit log at startup
+    match verify_audit_log() {
+        Ok(true) => info!("audit log OK at startup"),
+        Ok(false) => {
+            error!("audit log tampered at startup");
+            std::process::exit(2);
+        }
+        Err(e) => warn!("audit log verify error: {}", e),
+    }
+
+    // start IPC server if requested
+    if args.iter().any(|a| a == "--ipc") {
+        start_ipc_server();
+        chain = write_log("IPC_SERVER_STARTED", &chain);
+    }
+
+    if args.iter().any(|a| a == "--detect-nvme") {
+        match Command::new("powershell").args(&["-Command", "Get-Disk | Select Model,BusType | ConvertTo-Json"]).output() {
+            Ok(out) => {
+                info!("{}", String::from_utf8_lossy(&out.stdout));
+                chain = write_log("NVME_DETECTED", &chain);
+            }
+            Err(e) => error!("powershell failed: {}", e),
+        }
+    }
+
+    if args.iter().any(|a| a == "--clear-tpm") {
+        if bitlocker_protected() || secure_boot_enabled() {
+            error!("blocked: BitLocker or Secure Boot active - skipping TPM clear");
+        } else {
+            match Command::new("powershell").args(&["-Command", "Clear-Tpm"]).spawn() {
+                Ok(_) => chain = write_log("TPM_CLEAR_SCHEDULED", &chain),
+                Err(e) => error!("TPM clear failed: {}", e),
+            }
+        }
+    }
+
+    if args.iter().any(|a| a == "--wipe-hdd") {
+        if bitlocker_protected() || secure_boot_enabled() {
+            error!("blocked: BitLocker or Secure Boot active - skipping HDD wipe");
+        } else {
+            match Command::new("cipher").args(&["/w:C:"]).spawn() {
+                Ok(_) => chain = write_log("HDD_OVERWRITE_STARTED", &chain),
+                Err(e) => error!("cipher failed: {}", e),
+            }
+        }
+    }
+
+    if args.iter().any(|a| a == "--verify-log") {
+        match verify_audit_log() {
+            Ok(true) => info!("audit log valid"),
+            Ok(false) => error!("audit log tampered"),
+            Err(e) => error!("verify error: {}", e),
+        }
+    }
+
+    info!("Audit chain head: {}", chain);
+}
