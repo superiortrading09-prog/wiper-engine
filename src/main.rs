@@ -613,18 +613,22 @@ fn usage() -> &'static str {
 Options:
   --help, -h            Show this help message
   --version             Show version
-  --ipc                 Start IPC server
-  --verify-log          Verify audit log
+  --ipc                 Start IPC server (accept IPC connections)
+  --verify-log          Verify audit log integrity
+  --detect-nvme         Query disks (Get-Disk) and log detection
+  --clear-tpm           Schedule TPM clear (blocked when BitLocker or Secure Boot active)
+  --wipe-hdd            Overwrite free space on system drive using cipher
   --wipe-usb <LETTER> --mode <quick|full|secure> [--force-wipe] [--show-progress] [--verbose]
   --wipe-disk <N> --mode <quick|full|secure> [--dry-run] [--force-wipe] [--show-progress] [--verbose]
-  --passes <N>          Number of passes for secure wipe (default 3)
-  clean-workspace [--dry-run]
+  --passes <N>          Number of passes for secure wipe (default: 3)
+  --drive <LETTER>      Drive letter used by some commands (default: C:)
+  clean-workspace [--dry-run]  Remove common workspace artifacts (confirmation required)
+
 Examples:
-  wiper-engine --wipe-disk 1 --mode full --dry-run    # Preview full wipe on disk 1 (no diskpart)
-  wiper-engine --wipe-disk=1 --mode=full --dry-run    # same as above (key=value style)
-  # PowerShell: run two commands sequentially using semicolon
+  wiper-engine --wipe-disk 1 --mode full --dry-run    # Preview full wipe on disk 1
+  wiper-engine --wipe-disk=1 --mode=full --dry-run   # key=value style
+  wiper-engine --wipe-usb E --mode full --show-progress --verbose
   PowerShell: .\\wiper-engine.exe --wipe-disk 1 --mode full --dry-run; .\\wiper-engine.exe --wipe-disk=1 --mode=full --dry-run
-  wiper-engine --wipe-usb E --mode full              # Wipe USB using drive-letter lookup (no diskpart)
 "
 }
 
