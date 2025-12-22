@@ -1,0 +1,16 @@
+/target
+
+# IDE
+.vs/
+.vscode/
+
+# Runtime / test artifacts
+audit.log
+ipc.addr
+ipc_out.txt
+ipc_err.txt
+ipc_*.txt
+*.log
+
+# Misc
+# (removed accidental entry)

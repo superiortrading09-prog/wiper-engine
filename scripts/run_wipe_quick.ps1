@@ -1,0 +1,23 @@
+# Safe wrapper to run quick wipe for E:
+# Uses `wiper-engine` to perform a quick wipe (head/tail zeros) instead of DiskPart.
+Write-Host "Important: This will DESTROY all data on the target device."
+Write-Host "To proceed, type the exact confirmation phrase: I CONFIRM ERASE E: QUICK"
+$resp = Read-Host 'Confirmation'
+if ($resp -ne 'I CONFIRM ERASE E: QUICK') {
+    Write-Host "Confirmation mismatch; aborting."; exit 1
+}
+# Sanity check: confirm disk 1 is the SanDisk device
+$disk = Get-Disk -Number 1 -ErrorAction SilentlyContinue
+if (-not $disk) { Write-Host "Disk 1 not found; aborting."; exit 1 }
+if ($disk.FriendlyName -notlike '*SanDisk*') {
+    Write-Host "Warning: Disk 1 does not appear to be SanDisk (found: $($disk.FriendlyName)). Aborting."; exit 1
+}
+# choose binary path (prefer release build)
+$cwd = Split-Path -Parent $PSCommandPath
+$releasePath = Join-Path $cwd '..\target\release\wiper-engine.exe'
+$debugPath = Join-Path $cwd '..\target\debug\wiper-engine.exe'
+$exe = if (Test-Path $releasePath) { $releasePath } elseif (Test-Path $debugPath) { $debugPath } else { Write-Host "wiper-engine binary not found in target/; please build first."; exit 1 }
+Write-Host "Invoking: $exe --wipe-usb E --mode quick"
+& $exe --wipe-usb E --mode quick
+if ($LASTEXITCODE -ne 0) { Write-Host "wiper-engine failed with exit code $LASTEXITCODE"; exit $LASTEXITCODE }
+Write-Host "wiper-engine completed (verify disk state using Get-Disk/Get-Partition/Get-Volume)."
